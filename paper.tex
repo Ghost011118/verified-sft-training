@@ -1,0 +1,117 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage{amsmath,amssymb,amsthm,booktabs}
+\usepackage[a4paper,margin=25mm]{geometry}
+\usepackage[colorlinks=true,linkcolor=black,citecolor=blue,urlcolor=blue]{hyperref}
+\linespread{1.12}
+\setlength{\parskip}{0.35em}
+\newtheorem{theorem}{Theorem}
+\hypersetup{pdftitle={Exact Layerwise Pruning for Long-Prompt, Short-Answer Training}}
+\title{Exact Layerwise Pruning for Long-Prompt, Short-Answer Training\\[0.5em]
+\large Reducing Computation While Preserving the Objective and Parameter Gradients}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Response-supervised training often gives a causal language model a long prompt and applies the loss to only a short span in the response. Limiting vocabulary projections still leaves a Transformer computing hidden states for the entire input at every layer. We trace causal attention dependencies backward from the supervised positions to identify the necessary queries, keys and values, and feed-forward outputs at each layer. Under deterministic execution without dropout and with position-wise operations elsewhere, this preserves the supervised outputs and the objective, and consequently the mathematical parameter gradients. Lean~4 checks output equivalence and closure minimality. In two 10-step AdamW runs of an eight-layer CPU prototype on public Tiny Shakespeare and Stanford Alpaca text, the method reduced median training-step time by approximately 32\%--52\% for local attention compared with a baseline that already crops unreachable input and computes only supervised queries in the final layer. Floating-point gradient and parameter differences were small. These experiments check the training path and CPU cost. Production-scale GPU throughput and generation quality remain untested.
+\end{abstract}
+
+\noindent\textbf{Keywords}\quad language model training, supervision mask, dependency closure, local attention, Lean~4
+
+\section{Problem and related work}
+
+Instruction tuning commonly supervises the response. The model sees the prompt and preceding content, while cross-entropy is evaluated on response targets. Computing the vocabulary projection only at these positions saves output-head work. Prompt hidden states may still be read by response queries, and discarding them indiscriminately can change predictions and gradients. Given an attention structure and known supervision positions, can we automatically derive the required computation while keeping the objective?
+
+Random-LTD randomly drops some positions in intermediate layers \cite{randomltd}. DropBP randomly omits some backward paths \cite{dropbp}. Both aim to reduce training cost while retaining model quality. Hierarchical Balance Packing primarily balances long-context training batches \cite{hbp}. HARTS reuses shared histories across reinforcement-learning trajectories \cite{harts}. We consider a single sequence and use its actual supervision positions to prune structural dependencies. Local attention windows are established \cite{longformer}. Our contribution is the layerwise construction separating query and key/value work, a proof of dependency closure, and training-step measurements against a strong cropping baseline.
+
+\section{Dependency pruning and gradient equivalence}
+
+Let \(h_{\ell,i}\) be the output at position \(i\) in layer \(\ell\), with preceding-layer dependency set \(D_\ell(i)\). For a causal Transformer with residual connections, position-wise layer normalization, and position-wise feed-forward layers, the dependencies consist of the current position and the keys and values its query can read. A standard local layer has dependencies
+\[
+  D_\ell(i)=\{\max(0,i-w_\ell+1),\ldots,i\}.
+\]
+A global causal layer reads \(\{0,\ldots,i\}\). Absolute position indices are retained and forbidden attention edges remain masked. Let \(M\) be the required output positions in the final layer. Set \(S_L=M\) and work backward:
+\[
+                    S_{\ell-1}=\bigcup_{i\in S_\ell}D_\ell(i).
+\]
+At layer \(\ell\), the method computes queries, attention outputs, residual outputs, and feed-forward outputs only for \(S_\ell\). It computes keys and values for \(S_{\ell-1}\). Next-token training uses the output at position \(i\) to supervise position \(i+1\). If the response starts at position \(P\), the first supervised query is at position \(P-1\).
+
+\begin{theorem}[Preservation of supervised outputs and structural minimality]
+Assume operations are deterministic, each position reads only its declared preceding-layer dependencies, and parameters are shared by the two execution paths. Executing each layer on \(S_\ell\) yields the same final outputs on \(M\) as full execution. Any other plan that retains every output in \(M\) and every declared dependency of each retained position contains \(S_\ell\) at every layer.
+\end{theorem}
+\begin{proof}
+Proceed forward from the input. At layer \(\ell\), all dependencies of any \(i\in S_\ell\) lie in \(S_{\ell-1}\). Their values agree by induction, so the deterministic layer operation produces the same result. For minimality, proceed backward from \(M\). Retaining a position requires retaining all of its declared dependencies. At each step, every structurally closed plan must therefore contain their union.
+\end{proof}
+
+If the objective uses only vocabulary outputs at \(M\), the theorem applies for every fixed parameter value. Full and pruned execution therefore define the same function of the parameters, so their gradients agree wherever that function is differentiable. This is a mathematical statement under identical attention rules, supervision positions, and parameters. Different floating-point tensor shapes or reduction orders can introduce rounding differences. Minimality refers to the declared dependency graph. Special weight values, such as exact zeros, can permit further algebraic simplification.
+
+\paragraph{Local-window row counts.}
+Suppose a prompt has \(P\) tokens, the response has \(C\) supervised targets, and all \(L\) layers have local causal width \(w\). The supervised positions range from \(P-1\) to \(P+C-2\). Layer \(\ell\) uses
+\[
+      |S_\ell|=C+\min\big(P-1,(L-\ell)(w-1)\big).
+\]
+This interval expands leftward as dependencies are traced backward. Input cropping alone reduces the whole sequence to \(|S_0|\). The layerwise schedule trims additional work in upper layers. A global causal block may require the full preceding prefix for earlier layers, reducing the opportunity for layerwise shortening.
+
+\paragraph{Lean verification.}
+The formalization represents each layer as a function with a declared position-dependency table. It proves single-layer preservation, output equivalence when removed positions may be filled arbitrarily, and inclusion of the derived demand set in any structurally closed plan. Gradient equivalence follows mathematically from equality of the parameter-dependent objectives. The Python tensor implementation and PyTorch autodifferentiation are checked numerically. Lean does not verify the operator kernels or their floating-point behavior.
+
+\section{Training experiments}
+
+\paragraph{Data and configuration.}
+Tiny Shakespeare provides fixed windows of real text for continuation training \cite{shakespeare}. Stanford Alpaca supplies the first 20 public generated instruction examples in source order that satisfy the length criteria \cite{alpaca}. Each prompt contains at least 512 bytes and each answer at least 32 bytes. We retain the last 512 prompt bytes and the first 32 answer bytes, using UTF-8 bytes as tokens. The filter targets long prompts with short responses, the prespecified use case. It is not an estimate of average acceleration across either corpus.
+
+The model is a randomly initialized eight-layer causal decoder with width 96, four attention heads, feed-forward width 384, a 256-token vocabulary, and about 1.14 million parameters. We test local widths 32 and 64, and a hybrid configuration with global attention in layers three and six. Dropout is disabled. Each method starts from the same parameters and takes 10 AdamW updates on the same two-example batches in the same order. We time clearing gradients, forward cross-entropy, backward computation, and the optimizer update. The first two steps are excluded, and method order is randomized at each step. The system uses PyTorch 2.12.0 on an AMD Ryzen 7 5800H CPU with two threads. Mask plans are constructed in advance and reused for fixed shapes.
+
+\paragraph{Baselines.}
+All four methods compute vocabulary scores only at supervised positions and drop input after the final supervised position. Full execution computes every remaining position. Input cropping removes the unreachable prefix at the input. Input cropping with final-layer query pruning uses the same cropped input and omits unsupervised queries in the last layer. Layerwise execution follows \(S_\ell\). All methods use the same PyTorch attention operator, model parameters at initialization, and supervision targets.
+
+\section{Results}
+
+\begin{center}
+\small
+\begin{tabular}{llrrrr}
+\toprule
+Corpus & Attention & Full & Input crop & Crop + final queries & Layerwise \\
+\midrule
+Shakespeare & Local 32 & 146.15 & 59.69 & 55.85 & 36.02 \\
+Shakespeare & Local 64 & 150.47 & 141.75 & 126.31 & 66.70 \\
+Shakespeare & Hybrid & 146.09 & 147.72 & 129.14 & 101.93 \\
+Alpaca & Local 32 & 144.61 & 58.70 & 56.66 & 35.77 \\
+Alpaca & Local 64 & 150.37 & 139.39 & 127.87 & 67.89 \\
+Alpaca & Hybrid & 146.12 & 144.00 & 132.05 & 100.63 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent The table reports first-run median milliseconds per complete training step. Relative to input cropping with final-layer query pruning, the reductions in the four local settings were 35.5\%, 47.2\%, 36.9\%, and 46.9\%. In the two hybrid settings they were 21.1\% and 23.8\%. A second run in a separate process gave local reductions of 34.3\%, 52.0\%, 32.2\%, and 50.7\%, and hybrid reductions of 24.7\% and 22.2\%. All non-timing records were identical across both runs. At local width 32, the query row count per sequence decreases from 1,992 in the strong baseline to 1,124, while the key/value row count decreases from 2,240 to 1,372.
+
+Across configurations, the maximum relative \(L_2\) difference of the full parameter gradient in one step was about \(4.52\times10^{-16}\) in FP64 and \(2.33\times10^{-7}\) in FP32. After ten updates, the largest relative parameter difference between layerwise and full execution was about \(3.2\times10^{-9}\). An independent dependency traversal checks noncontiguous supervision positions with global, local, unit-width, and hybrid attention. Deliberately removing valid context, or renumbering absolute position lookups after pruning, changes the output appreciably.
+
+\section{Scope and limitations}
+
+The method applies to structurally sparse supervision. Full-sequence supervision, many global attention layers, or a high response-to-prompt ratio can reduce the removable work. Dropout randomness, cross-token normalization, and routing load losses require an appropriate dependency analysis. The method preserves the model's receptive field. These training efficiency experiments do not measure response quality or reasoning ability.
+
+The current evidence comes from a small CPU model, fixed lengths, and byte-level tokenization. Fused attention, mixed precision, gradient accumulation, and distributed communication can change the bottlenecks of a GPU system. Batches with varying lengths and supervision patterns require accounting for dynamic planning and scheduling cost. Query and key/value row counts alone cannot establish memory or throughput improvements. For a concrete language model, a follow-up evaluation should retain its attention implementation and packing strategy and measure complete training steps.
+
+\clearpage
+\section*{Reproduction}
+The package includes both text inputs, full training-time sequences, loss and gradient comparisons, Lean source, and environment details. Run \texttt{lean Supervision.lean}, \texttt{python check.py}, and the benchmark command in the README to reproduce the corresponding checks.
+
+\begin{thebibliography}{9}
+\bibitem{randomltd} Random-LTD: Random and Layerwise Token Dropping Brings Efficient Training for Large-scale Transformers.
+\href{https://arxiv.org/abs/2211.11586}{arXiv:2211.11586}.
+\bibitem{dropbp} DropBP: Accelerating Fine-Tuning of Large Language Models by Dropping Backward Propagation.
+\href{https://arxiv.org/abs/2402.17812}{arXiv:2402.17812}.
+\bibitem{hbp} Hierarchical Balance Packing: Towards Efficient Supervised Fine-tuning for Long-Context LLM.
+\href{https://arxiv.org/abs/2503.07680}{arXiv:2503.07680}.
+\bibitem{harts} HARTS: A Prefix-Sharing Training System for Agentic RL with Hybrid-Attention Models.
+\href{https://arxiv.org/abs/2608.28158}{arXiv:2608.28158}.
+\bibitem{longformer} Iz Beltagy, Matthew E. Peters, and Arman Cohan. Longformer: The Long-Document Transformer.
+\href{https://arxiv.org/abs/2004.05150}{arXiv:2004.05150}.
+\bibitem{shakespeare} Andrej Karpathy. Tiny Shakespeare, char-rnn data.
+\href{https://github.com/karpathy/char-rnn/tree/master/data/tinyshakespeare}{Source repository}.
+\bibitem{alpaca} Rohan Taori et al. Stanford Alpaca instruction-following data, 2023.
+\href{https://github.com/tatsu-lab/stanford_alpaca}{Source repository}.
+\end{thebibliography}
+\end{document}

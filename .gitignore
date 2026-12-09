@@ -1,0 +1,4 @@
+__pycache__/
+.venv/
+shakespeare.txt
+reproduced.json
