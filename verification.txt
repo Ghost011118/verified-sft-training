@@ -1,0 +1,10 @@
+Lean (version 4.24.0, x86_64-w64-windows-gnu, commit 797c613eb9b6d4ec95db23e3e00af9ac6657f24b, Release)
+'SupervisedExecution.outputs_preserved' depends on axioms: [propext, Quot.sound]
+'SupervisedExecution.sliced_preserved' depends on axioms: [propext, Quot.sound]
+'SupervisedExecution.needed_is_minimal' depends on axioms: [propext, Quot.sound]
+
+Four attention schedules match dense logits and every parameter gradient.
+Independent dependency walk and both negative controls passed.
+
+The absolute-position negative control changes only the embedding lookup and preserves the token selection and attention mask.
+Both complete benchmark runs passed the loss, gradient and ten-step parameter tolerances; non-timing fields match exactly.
